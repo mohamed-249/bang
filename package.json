@@ -1,0 +1,21 @@
+
+{
+  "name": "bang-bot",
+  "version": "1.0.0",
+  "description": "Telegram controlled WhatsApp bot",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.18",
+    "telegraf": "^4.16.3",
+    "qrcode": "^1.5.4",
+    "pino": "^9.6.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  }
+}
