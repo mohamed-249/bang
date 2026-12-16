@@ -13,12 +13,10 @@ const QRCode = require("qrcode");
 const P = require("pino");
 
 const app = express();
-app.use(express.json());
 
 const TOKEN = process.env.TELEGRAM_TOKEN;
 const ADMIN = String(process.env.ADMIN_ID || "");
 const PORT = process.env.PORT || 3000;
-
 const DOMAIN = (
   process.env.RENDER_EXTERNAL_URL ||
   process.env.PUBLIC_URL ||
@@ -37,25 +35,32 @@ let sock = null;
 let connected = false;
 let latestQR = null;
 let reconnectTimer = null;
-let startingWhatsApp = false;
+let starting = false;
+let generation = 0;
 
-// Security
+// =================================
+// SECURITY
+// =================================
 
 function isAdmin(ctx) {
   return String(ctx.from?.id) === ADMIN;
 }
 
-// Telegram notifications
+// =================================
+// TELEGRAM NOTIFICATIONS
+// =================================
 
 async function notify(message) {
   try {
     await bot.telegram.sendMessage(ADMIN, message);
   } catch (error) {
-    console.error("Telegram notification failed:", error.message);
+    console.error("Telegram Error:", error.message);
   }
 }
 
-// Extract WhatsApp text
+// =================================
+// MESSAGE EXTRACTION
+// =================================
 
 function getMessageText(message) {
   const msg = message.message || {};
@@ -66,24 +71,24 @@ function getMessageText(message) {
     msg.imageMessage?.caption ||
     msg.videoMessage?.caption ||
     msg.documentMessage?.caption ||
-    msg.buttonsResponseMessage?.selectedDisplayText ||
-    msg.listResponseMessage?.title ||
     "[Media or unsupported message]"
   );
 }
 
-// Telegram commands
+// =================================
+// TELEGRAM COMMANDS
+// =================================
 
 bot.start(async (ctx) => {
   if (!isAdmin(ctx)) return;
 
   await ctx.reply(
     "🤖 Welcome to Bang Bot!\n\n" +
-    "📡 WhatsApp Control Panel\n\n" +
+    "WhatsApp Control Panel\n\n" +
     "/status - Connection status\n" +
-    "/qr - Show WhatsApp QR\n" +
+    "/qr - Show pairing QR\n" +
     "/send - Send WhatsApp message\n" +
-    "/help - Help"
+    "/help - Commands"
   );
 });
 
@@ -103,9 +108,9 @@ bot.command("status", async (ctx) => {
 
   await ctx.reply(
     "🤖 Bang Bot Status\n\n" +
+    "Telegram: 🟢 Online\n" +
     "WhatsApp: " +
-    (connected ? "🟢 Connected" : "🔴 Disconnected") +
-    "\nTelegram: 🟢 Online"
+    (connected ? "🟢 Connected" : "🔴 Disconnected")
   );
 });
 
@@ -118,7 +123,7 @@ bot.command("qr", async (ctx) => {
 
   if (!latestQR) {
     return ctx.reply(
-      "⏳ QR is not ready yet. Please try again shortly."
+      "⏳ QR is not available yet.\nCheck Render Logs."
     );
   }
 
@@ -127,10 +132,14 @@ bot.command("qr", async (ctx) => {
 
     await ctx.replyWithPhoto(
       { source: image },
-      { caption: "📲 Scan using WhatsApp > Linked Devices." }
+      {
+        caption:
+          "📲 Scan using WhatsApp > Linked Devices."
+      }
     );
   } catch (error) {
-    await ctx.reply("❌ Could not generate QR.");
+    console.error("QR Error:", error);
+    await ctx.reply("❌ QR generation failed.");
   }
 });
 
@@ -156,93 +165,134 @@ bot.command("send", async (ctx) => {
   const message = parts.slice(1).join("|").trim();
 
   if (!/^\d{8,15}$/.test(number) || !message) {
-    return ctx.reply("❌ Invalid phone number or message.");
+    return ctx.reply("❌ Invalid number or message.");
   }
 
   try {
-    const jid = number + "@s.whatsapp.net";
-
-    await sock.sendMessage(jid, {
-      text: message
-    });
+    await sock.sendMessage(
+      number + "@s.whatsapp.net",
+      { text: message }
+    );
 
     await ctx.reply("✅ Message sent successfully.");
+
   } catch (error) {
-    console.error("Send error:", error.message);
+    console.error("Send Error:", error);
     await ctx.reply("❌ Failed to send message.");
   }
 });
 
-// WhatsApp connection
+// =================================
+// WHATSAPP CONNECTION
+// =================================
 
 async function connectWhatsApp() {
-  if (startingWhatsApp) return;
+  if (starting) return;
 
-  startingWhatsApp = true;
+  starting = true;
+  const myGeneration = ++generation;
 
   try {
     const { state, saveCreds } =
       await useMultiFileAuthState("./auth_info");
 
-    sock = makeWASocket({
+    const newSock = makeWASocket({
       auth: state,
       logger: P({ level: "silent" }),
-      browser: ["Bang Bot", "Chrome", "1.0.0"]
+      browser: ["Bang Bot", "Chrome", "1.0.0"],
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000
     });
 
-    sock.ev.on("creds.update", saveCreds);
+    sock = newSock;
 
-    sock.ev.on("connection.update", async (update) => {
-      const { connection, qr, lastDisconnect } = update;
+    newSock.ev.on("creds.update", saveCreds);
+
+    newSock.ev.on("connection.update", async (update) => {
+      if (myGeneration !== generation) return;
+
+      const {
+        connection,
+        qr,
+        lastDisconnect
+      } = update;
+
+      // QR CODE
 
       if (qr) {
         latestQR = qr;
+
         await notify(
-          "📲 WhatsApp QR is ready!\nSend /qr to view it."
+          "📲 WhatsApp QR is ready!\n\n" +
+          "Send /qr to view the code."
         );
       }
+
+      // CONNECTED
 
       if (connection === "open") {
         connected = true;
         latestQR = null;
+        starting = false;
+
+        console.log("WhatsApp Connected!");
 
         await notify(
           "🟢 Bang Bot connected to WhatsApp successfully!"
         );
       }
 
+      // DISCONNECTED
+
       if (connection === "close") {
         connected = false;
 
-        const status =
-          lastDisconnect?.error?.output?.statusCode;
+        const error = lastDisconnect?.error;
+        const code = error?.output?.statusCode;
+        const reason = error?.message || "Unknown";
 
-        await notify("🔴 WhatsApp connection closed.");
+        console.log("\n========== DISCONNECTED ==========");
+        console.log("Status Code:", code);
+        console.log("Reason:", reason);
+        console.log("Error:", error);
+        console.log("==================================\n");
 
-        if (status === DisconnectReason.loggedOut) {
+        await notify(
+          "🔴 WhatsApp Disconnected\n\n" +
+          "Code: " + (code || "Unknown") + "\n" +
+          "Reason: " + reason
+        );
+
+        starting = false;
+
+        if (code === DisconnectReason.loggedOut) {
           latestQR = null;
+
           await notify(
-            "⚠️ WhatsApp session logged out. Pair again."
+            "⚠️ WhatsApp session logged out.\n" +
+            "A new pairing is required."
           );
+
           return;
         }
 
         if (!reconnectTimer) {
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            startingWhatsApp = false;
-            connectWhatsApp().catch(console.error);
-          }, 5000);
-        }
-      }
 
-      if (connection === "open") {
-        startingWhatsApp = false;
+            if (myGeneration === generation) {
+              connectWhatsApp().catch(console.error);
+            }
+          }, 10000);
+        }
       }
     });
 
-    sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    // INCOMING MESSAGES
+
+    newSock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (type !== "notify") return;
+      if (myGeneration !== generation) return;
 
       for (const msg of messages) {
         if (!msg.message || msg.key.fromMe) continue;
@@ -250,7 +300,6 @@ async function connectWhatsApp() {
         const jid = msg.key.remoteJid;
 
         if (!jid || jid === "status@broadcast") continue;
-        if (jid.endsWith("@g.us")) continue;
 
         const text = getMessageText(msg);
 
@@ -263,22 +312,27 @@ async function connectWhatsApp() {
     });
 
   } catch (error) {
-    startingWhatsApp = false;
+    starting = false;
 
-    console.error("WhatsApp startup error:", error);
+    console.error("WhatsApp Startup Error:", error);
 
-    await notify("❌ WhatsApp startup failed.");
+    await notify(
+      "❌ WhatsApp Startup Error\n\n" +
+      (error.message || "Unknown error")
+    );
 
     if (!reconnectTimer) {
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         connectWhatsApp().catch(console.error);
-      }, 10000);
+      }, 15000);
     }
   }
 }
 
-// HTTP server
+// =================================
+// HTTP SERVER
+// =================================
 
 app.get("/", (req, res) => {
   res.status(200).send("Bang Bot is running 🤖");
@@ -286,8 +340,9 @@ app.get("/", (req, res) => {
 
 app.get("/health", (req, res) => {
   res.json({
-    status: "online",
-    whatsapp: connected ? "connected" : "disconnected"
+    telegram: "online",
+    whatsapp: connected ? "connected" : "disconnected",
+    uptime: process.uptime()
   });
 });
 
@@ -295,28 +350,32 @@ app.use(
   bot.webhookCallback("/telegram-webhook")
 );
 
-// Start application
+// =================================
+// START
+// =================================
 
 async function main() {
   app.listen(PORT, async () => {
-    console.log("Bang Bot HTTP server started.");
+    console.log("HTTP Server Started");
 
     try {
       await bot.telegram.setWebhook(
         DOMAIN + "/telegram-webhook"
       );
 
-      console.log("Telegram webhook activated.");
+      console.log("Telegram Webhook Activated");
+
+      await notify("🤖 Bang Bot Server Started");
 
       await connectWhatsApp();
 
     } catch (error) {
-      console.error("Startup error:", error);
+      console.error("Startup Error:", error);
     }
   });
 }
 
-main();
+main().catch(console.error);
 
 process.once("SIGINT", () => bot.stop("SIGINT"));
 process.once("SIGTERM", () => bot.stop("SIGTERM"));
