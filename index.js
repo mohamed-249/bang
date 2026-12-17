@@ -9,7 +9,7 @@ const {
 } = require("@whiskeysockets/baileys");
 
 const { Telegraf } = require("telegraf");
-const QRCode = require("qrcode");
+const { randomInt } = require("node:crypto");
 const P = require("pino");
 
 const app = express();
@@ -43,11 +43,11 @@ bot.catch((error, ctx) => {
 
 let sock = null;
 let connected = false;
-let latestQR = null;
 let reconnectTimer = null;
 let starting = false;
 let generation = 0;
-let lastQR = null;
+let pendingPairingRequest = null;
+let pairingInProgress = false;
 
 // =================================
 // SECURITY
@@ -66,36 +66,6 @@ async function notify(message) {
     await bot.telegram.sendMessage(ADMIN, message);
   } catch (error) {
     console.error("Telegram Error:", error.message);
-  }
-}
-
-function isRetryableTelegramError(error) {
-  const code = error?.code || error?.cause?.code;
-  return (
-    ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED", "ENOTFOUND"].includes(code) ||
-    /socket hang up|network error|timed out/i.test(error?.message || "")
-  );
-}
-
-async function sendQrPhoto(chatId, image, options) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      return await bot.telegram.sendPhoto(
-        chatId,
-        { source: image },
-        options
-      );
-    } catch (error) {
-      if (attempt === 3 || !isRetryableTelegramError(error)) {
-        throw error;
-      }
-
-      console.error(
-        `Telegram QR photo send failed (attempt ${attempt}); retrying:`,
-        error.message
-      );
-      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
-    }
   }
 }
 
@@ -127,7 +97,7 @@ bot.start(async (ctx) => {
     "🤖 Welcome to Bang Bot!\n\n" +
     "WhatsApp Control Panel\n\n" +
     "/status - Connection status\n" +
-    "/qr - Show pairing QR\n" +
+    "/qr <phone> - Get 8-digit WhatsApp pairing code\n" +
     "/send - Send WhatsApp message\n" +
     "/help - Commands"
   );
@@ -139,7 +109,7 @@ bot.help(async (ctx) => {
   await ctx.reply(
     "🤖 Bang Bot Commands\n\n" +
     "/status\n" +
-    "/qr\n" +
+    "/qr 201234567890 (رقم واتساب مع مفتاح الدولة)\n" +
     "/send 201XXXXXXXXX | Hello"
   );
 });
@@ -162,30 +132,41 @@ bot.command("qr", async (ctx) => {
     return ctx.reply("✅ WhatsApp is already connected.");
   }
 
-  if (!latestQR) {
+  if (pairingInProgress || pendingPairingRequest) {
+    return ctx.reply("⏳ A pairing-code request is already in progress.");
+  }
+
+  const phoneNumber = ctx.message.text
+    .replace(/^\/qr(@\w+)?\s*/i, "")
+    .trim()
+    .replace(/\D/g, "");
+
+  if (!/^\d{8,15}$/.test(phoneNumber)) {
     return ctx.reply(
-      "⏳ QR is not available yet.\nCheck Render Logs."
+      "أرسل رقم واتساب مع مفتاح الدولة، أرقام فقط.\n" +
+      "مثال: /qr 201234567890"
     );
   }
 
-  try {
-    const image = await QRCode.toBuffer(latestQR);
+  pendingPairingRequest = {
+    chatId: ctx.chat.id,
+    phoneNumber,
+    pairingCode: String(randomInt(0, 100000000)).padStart(8, "0")
+  };
 
-    await sendQrPhoto(
-      ctx.chat.id,
-      image,
-      {
-        caption:
-          "📲 Scan using WhatsApp > Linked Devices."
-      }
+  try {
+    await ctx.reply(
+      "⏳ جاري طلب كود الربط لرقم واتساب. سأرسله هنا فور جاهزيته.\n" +
+      "في واتساب اختر الأجهزة المرتبطة > ربط باستخدام رقم الهاتف."
     );
   } catch (error) {
-  console.error("QR ERROR DETAILS:", error.stack || error);
+    console.error("Pairing Acknowledgement Error:", error.stack || error);
+  }
 
-  await ctx.reply(
-    "❌ QR Error\n\n" +
-    String(error.message || error)
-  );
+  if (sock) {
+    void processPairingRequest(sock);
+  } else if (!starting) {
+    connectWhatsApp().catch(console.error);
   }
 });
 
@@ -228,6 +209,49 @@ bot.command("send", async (ctx) => {
   }
 });
 
+async function processPairingRequest(targetSock) {
+  if (!pendingPairingRequest || pairingInProgress) return;
+
+  const request = pendingPairingRequest;
+  pendingPairingRequest = null;
+  pairingInProgress = true;
+
+  let code;
+  try {
+    code = await targetSock.requestPairingCode(
+      request.phoneNumber,
+      request.pairingCode
+    );
+  } catch (error) {
+    console.error("Pairing Code Error:", error.stack || error);
+
+    try {
+      await bot.telegram.sendMessage(
+        request.chatId,
+        "❌ تعذر طلب كود الربط: " +
+        String(error.message || error)
+      );
+    } catch (telegramError) {
+      console.error("Pairing Error Notification Failed:", telegramError);
+    }
+    pairingInProgress = false;
+    return;
+  }
+
+  try {
+    await bot.telegram.sendMessage(
+      request.chatId,
+      "🔐 كود ربط واتساب:\n\n" +
+      code +
+      "\n\nأدخله في واتساب ضمن خيار «ربط باستخدام رقم الهاتف»."
+    );
+  } catch (error) {
+    console.error("Pairing Code Delivery Error:", error.stack || error);
+  } finally {
+    pairingInProgress = false;
+  }
+}
+
 // =================================
 // WHATSAPP CONNECTION
 // =================================
@@ -258,61 +282,24 @@ async function connectWhatsApp() {
     newSock.ev.on("connection.update", async (update) => {
       if (myGeneration !== generation) return;
 
-      const {
-        connection,
-        qr,
-        lastDisconnect
-      } = update;
-
-      // QR CODE
-
-
-
-      
-      if (qr && qr !== lastQR) {
-  latestQR = qr;
-  lastQR = qr;
-
-  console.log("New WhatsApp QR generated");
-
-  try {
-    const image = await QRCode.toBuffer(qr);
-
-    await sendQrPhoto(
-      ADMIN,
-      image,
-      {
-        caption:
-          "📲 Bang Bot - WhatsApp Pairing\n\n" +
-          "افتح واتساب > الأجهزة المرتبطة > ربط جهاز\n" +
-          "امسح رمز QR الآن."
-      }
-    );
-
-    console.log("QR sent to Telegram");
-
-  } catch (error) {
-    console.error("QR Send Error:", error);
-  }
-      }
+      const { connection, lastDisconnect } = update;
 
       // CONNECTED
 
       if (connection === "open") {
-  connected = true;
-  latestQR = null;
-  lastQR = null;
-  starting = false;
+        connected = true;
+        starting = false;
 
-  await notify(
-    "🟢 WhatsApp Connected Successfully!"
-  );
+        await notify(
+          "🟢 WhatsApp Connected Successfully!"
+        );
       }
 
       // DISCONNECTED
 
       if (connection === "close") {
         connected = false;
+        sock = null;
 
         const error = lastDisconnect?.error;
         const code = error?.output?.statusCode;
@@ -333,8 +320,6 @@ async function connectWhatsApp() {
         starting = false;
 
         if (code === DisconnectReason.loggedOut) {
-          latestQR = null;
-
           await notify(
             "⚠️ WhatsApp session logged out.\n" +
             "A new pairing is required."
@@ -377,6 +362,8 @@ async function connectWhatsApp() {
         );
       }
     });
+
+    void processPairingRequest(newSock);
 
   } catch (error) {
     starting = false;
