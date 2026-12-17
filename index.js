@@ -17,6 +17,7 @@ const app = express();
 const TOKEN = process.env.TELEGRAM_TOKEN;
 const ADMIN = String(process.env.ADMIN_ID || "");
 const PORT = process.env.PORT || 3000;
+const WEBHOOK_PATH = "/telegram-webhook";
 const DOMAIN = (
   process.env.RENDER_EXTERNAL_URL ||
   process.env.PUBLIC_URL ||
@@ -30,6 +31,15 @@ if (!TOKEN || !ADMIN || !DOMAIN) {
 }
 
 const bot = new Telegraf(TOKEN);
+
+bot.catch((error, ctx) => {
+  console.error(
+    "Telegram update error:",
+    error?.stack || error,
+    "Update:",
+    ctx?.update?.update_id || "unknown"
+  );
+});
 
 let sock = null;
 let connected = false;
@@ -371,9 +381,11 @@ app.get("/health", (req, res) => {
   });
 });
 
-app.use(
-  bot.webhookCallback("/telegram-webhook")
-);
+app.use(express.json({ limit: "1mb" }));
+
+const telegramWebhook = bot.webhookCallback(WEBHOOK_PATH);
+
+app.post(WEBHOOK_PATH, telegramWebhook);
 
 // =================================
 // START
@@ -385,22 +397,25 @@ async function main() {
 
     try {
       await bot.telegram.setWebhook(
-        DOMAIN + "/telegram-webhook"
+        DOMAIN + WEBHOOK_PATH
       );
 
       console.log("Telegram Webhook Activated");
-
-      await notify("🤖 Bang Bot Server Started");
-
-      await connectWhatsApp();
-
     } catch (error) {
-      console.error("Startup Error:", error);
+      console.error("Telegram Webhook Setup Error:", error);
     }
+
+    await notify("🤖 Bang Bot Server Started");
+    await connectWhatsApp();
   });
 }
 
 main().catch(console.error);
 
-process.once("SIGINT", () => bot.stop("SIGINT"));
-process.once("SIGTERM", () => bot.stop("SIGTERM"));
+function stopServer(signal) {
+  console.log(`Received ${signal}, shutting down.`);
+  process.exit(0);
+}
+
+process.once("SIGINT", () => stopServer("SIGINT"));
+process.once("SIGTERM", () => stopServer("SIGTERM"));
