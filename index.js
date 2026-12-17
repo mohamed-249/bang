@@ -12,6 +12,7 @@ const { Markup, Telegraf } = require("telegraf");
 const { randomInt } = require("node:crypto");
 const P = require("pino");
 
+const ITEMS_PER_PAGE = 8;
 const app = express();
 
 const TOKEN = process.env.TELEGRAM_TOKEN;
@@ -33,7 +34,9 @@ if (!TOKEN || !ADMIN || !DOMAIN) {
 const bot = new Telegraf(TOKEN);
 const MAIN_MENU = Markup.keyboard([
   ["🔗 ربط واتساب", "📊 حالة الاتصال"],
-  ["📨 إرسال رسالة", "ℹ️ المساعدة"],
+  ["📨 إرسال رسالة", "📨 إرسال لمجموعة"],
+  ["👥 مجموعات واتساب", "💬 كل الدردشات"],
+  ["ℹ️ المساعدة"],
   ["❌ إلغاء"]
 ]).resize().persistent();
 
@@ -56,6 +59,9 @@ let pairingInProgress = false;
 let awaitingPairingPhone = false;
 let pairingSocketReady = false;
 let pendingSend = null;
+const chats = new Map();
+const contacts = new Map();
+const groups = new Map();
 
 // =================================
 // SECURITY
@@ -79,6 +85,99 @@ async function notify(message) {
 
 function replyWithMenu(ctx, message) {
   return ctx.reply(message, MAIN_MENU);
+}
+
+function getChatName(jid) {
+  const chat = chats.get(jid);
+  const contact = contacts.get(jid);
+  return (
+    groups.get(jid)?.subject ||
+    chat?.name ||
+    contact?.notify ||
+    contact?.name ||
+    contact?.verifiedName ||
+    jid.split("@")[0]
+  );
+}
+
+function rememberChats(items = []) {
+  for (const chat of items) {
+    if (!chat?.id) continue;
+    chats.set(chat.id, { ...chats.get(chat.id), ...chat });
+  }
+}
+
+function rememberContacts(items = []) {
+  for (const contact of items) {
+    if (!contact?.id) continue;
+    contacts.set(contact.id, { ...contacts.get(contact.id), ...contact });
+  }
+}
+
+function makeChatListKeyboard(entries, type, page, totalPages) {
+  const rows = entries.map((entry) => [
+    Markup.button.callback(
+      `${type === "group" ? "👥" : "👤"} ${getChatName(entry.id)}`.slice(0, 60),
+      `target:${entry.id}`
+    )
+  ]);
+  const navigation = [];
+  if (page > 0) navigation.push(Markup.button.callback("⬅️ السابق", `list:${type}:${page - 1}`));
+  if (page + 1 < totalPages) navigation.push(Markup.button.callback("التالي ➡️", `list:${type}:${page + 1}`));
+  if (navigation.length) rows.push(navigation);
+  return Markup.inlineKeyboard(rows);
+}
+
+async function showChatList(ctx, type, page = 0) {
+  if (!isAdmin(ctx)) return;
+  if (!connected || !sock) {
+    return replyWithMenu(ctx, "🔴 واتساب غير متصل حاليًا.");
+  }
+
+  let entries;
+  try {
+    if (type === "group") {
+      const participating = await sock.groupFetchAllParticipating();
+      for (const [id, metadata] of Object.entries(participating)) {
+        groups.set(id, metadata);
+        rememberChats([{ id, name: metadata.subject }]);
+      }
+      entries = Object.keys(participating).map((id) => ({ id }));
+    } else {
+      entries = [...chats.values()].filter(({ id }) =>
+        id.endsWith("@g.us") || id.endsWith("@s.whatsapp.net") || id.endsWith("@lid")
+      );
+      for (const [id, metadata] of groups) {
+        if (!entries.some((entry) => entry.id === id)) entries.push({ id });
+      }
+    }
+  } catch (error) {
+    console.error("WhatsApp chat list error:", error.stack || error);
+    return replyWithMenu(ctx, "❌ تعذر جلب القائمة من واتساب. حاول مرة أخرى.");
+  }
+
+  entries.sort((a, b) => getChatName(a.id).localeCompare(getChatName(b.id)));
+  if (type === "group") {
+    entries = entries.filter(({ id }) => id.endsWith("@g.us"));
+  }
+  if (!entries.length) {
+    const emptyMessage = type === "group"
+      ? "لا توجد مجموعات واتساب متاحة."
+      : "لم تصلني قائمة الدردشات بعد. تأكد من اتصال واتساب وحاول مجددًا.";
+    return replyWithMenu(ctx, emptyMessage);
+  }
+
+  const totalPages = Math.ceil(entries.length / ITEMS_PER_PAGE);
+  const safePage = Math.min(Math.max(page, 0), totalPages - 1);
+  const pageEntries = entries.slice(
+    safePage * ITEMS_PER_PAGE,
+    (safePage + 1) * ITEMS_PER_PAGE
+  );
+  const title = type === "group" ? "👥 مجموعات واتساب" : "💬 الدردشات";
+  await ctx.reply(
+    `${title} — ${entries.length} محادثة\nاختر محادثة لإرسال رسالة:`,
+    makeChatListKeyboard(pageEntries, type, safePage, totalPages)
+  );
 }
 
 // =================================
@@ -122,7 +221,10 @@ async function showHelp(ctx) {
     "🤖 المساعدة\n\n" +
     "🔗 ربط واتساب: أرسل رقم الهاتف مع مفتاح الدولة، ثم أدخل كود الربط في واتساب.\n" +
     "📊 حالة الاتصال: تعرض حالة واتساب.\n" +
-    "📨 إرسال رسالة: أدخل الرقم ثم نص الرسالة.\n\n" +
+    "📨 إرسال رسالة: أدخل الرقم ثم نص الرسالة.\n" +
+    "📨 إرسال لمجموعة: اختر مجموعة وأرسل النص.\n" +
+    "👥 مجموعات واتساب / 💬 كل الدردشات: استعراض محادثات واتساب.\n" +
+    "في مجموعات واتساب، أرسل .Asta لاستدعاء البوت.\n\n" +
     "يمكنك أيضًا استخدام /qr لبدء الربط."
   );
 }
@@ -182,6 +284,54 @@ async function promptToSendMessage(ctx) {
 }
 
 bot.hears("📨 إرسال رسالة", promptToSendMessage);
+
+async function showGroups(ctx) {
+  awaitingPairingPhone = false;
+  pendingSend = null;
+  return showChatList(ctx, "group");
+}
+
+async function showChats(ctx) {
+  awaitingPairingPhone = false;
+  pendingSend = null;
+  return showChatList(ctx, "chat");
+}
+
+bot.hears("📨 إرسال لمجموعة", showGroups);
+bot.hears("👥 مجموعات واتساب", showGroups);
+bot.hears("💬 كل الدردشات", showChats);
+
+bot.action(/^list:(group|chat):(\d+)$/, async (ctx) => {
+  if (!isAdmin(ctx)) return ctx.answerCbQuery("غير مصرح.");
+  await ctx.answerCbQuery();
+  await showChatList(ctx, ctx.match[1], Number(ctx.match[2]));
+});
+
+bot.action(/^target:(.+)$/, async (ctx) => {
+  if (!isAdmin(ctx)) return ctx.answerCbQuery("غير مصرح.");
+  if (!connected || !sock) {
+    await ctx.answerCbQuery("واتساب غير متصل.");
+    return replyWithMenu(ctx, "🔴 واتساب غير متصل حاليًا.");
+  }
+
+  const jid = ctx.match[1];
+  if (!jid.endsWith("@g.us") &&
+      !jid.endsWith("@s.whatsapp.net") &&
+      !jid.endsWith("@lid")) {
+    return ctx.answerCbQuery("المحادثة غير صالحة.");
+  }
+  awaitingPairingPhone = false;
+  await ctx.answerCbQuery();
+  pendingSend = {
+    step: "message",
+    jid,
+    recipientName: getChatName(jid)
+  };
+  await replyWithMenu(
+    ctx,
+    `✉️ اكتب نص الرسالة لإرسالها إلى:\n${getChatName(jid)}`
+  );
+});
 
 bot.hears("ℹ️ المساعدة", async (ctx) => {
   if (!isAdmin(ctx)) return;
@@ -243,18 +393,29 @@ async function handleText(ctx) {
         return replyWithMenu(ctx, "❌ الرقم غير صحيح. أعد إرسال الرقم مع مفتاح الدولة.");
       }
 
-      pendingSend = { step: "message", phoneNumber };
+      pendingSend = {
+        step: "message",
+        jid: phoneNumber + "@s.whatsapp.net",
+        recipientName: phoneNumber
+      };
       return replyWithMenu(ctx, "✉️ أرسل نص الرسالة الآن.");
     }
 
     const request = pendingSend;
     pendingSend = null;
+    if (!connected || !sock) {
+      return replyWithMenu(ctx, "🔴 انقطع اتصال واتساب قبل إرسال الرسالة.");
+    }
+
     try {
       await sock.sendMessage(
-        request.phoneNumber + "@s.whatsapp.net",
+        request.jid,
         { text }
       );
-      return replyWithMenu(ctx, "✅ تم إرسال الرسالة.");
+      return replyWithMenu(
+        ctx,
+        `✅ تم إرسال الرسالة إلى ${request.recipientName}.`
+      );
     } catch (error) {
       console.error("Send Error:", error);
       return replyWithMenu(ctx, "❌ تعذر إرسال الرسالة.");
@@ -342,7 +503,17 @@ async function processPairingRequest(targetSock) {
       "🔐 كود ربط واتساب:\n\n" +
       code +
       "\n\nأدخله في واتساب ضمن خيار «ربط باستخدام رقم الهاتف».",
-      MAIN_MENU
+      {
+        ...MAIN_MENU,
+        reply_markup: {
+          inline_keyboard: [[
+            {
+              text: "📋 نسخ الكود",
+              copy_text: { text: code }
+            }
+          ]]
+        }
+      }
     );
   } catch (error) {
     console.error("Pairing Code Delivery Error:", error.stack || error);
@@ -378,6 +549,29 @@ async function connectWhatsApp() {
     pairingSocketReady = false;
 
     newSock.ev.on("creds.update", saveCreds);
+    newSock.ev.on("messaging-history.set", ({ chats: historyChats, contacts: historyContacts }) => {
+      rememberChats(historyChats);
+      rememberContacts(historyContacts);
+    });
+    newSock.ev.on("chats.upsert", rememberChats);
+    newSock.ev.on("chats.update", (updates) => {
+      rememberChats(updates);
+    });
+    newSock.ev.on("chats.delete", (ids) => {
+      for (const id of ids) chats.delete(id);
+    });
+    newSock.ev.on("contacts.upsert", rememberContacts);
+    newSock.ev.on("contacts.update", rememberContacts);
+    newSock.ev.on("groups.upsert", (updates) => {
+      for (const group of updates) {
+        if (group.id) groups.set(group.id, { ...groups.get(group.id), ...group });
+      }
+    });
+    newSock.ev.on("groups.update", (updates) => {
+      for (const group of updates) {
+        if (group.id) groups.set(group.id, { ...groups.get(group.id), ...group });
+      }
+    });
 
     newSock.ev.on("connection.update", async (update) => {
       if (myGeneration !== generation) return;
@@ -462,10 +656,50 @@ async function connectWhatsApp() {
         if (!jid || jid === "status@broadcast") continue;
 
         const text = getMessageText(msg);
+        const isGroup = jid.endsWith("@g.us");
+        const senderJid = isGroup
+          ? (msg.key.participant || msg.participant)
+          : jid;
+
+        if (!chats.has(jid)) {
+          rememberChats([{ id: jid, name: isGroup ? groups.get(jid)?.subject : undefined }]);
+        }
+        if (senderJid && msg.pushName) {
+          rememberContacts([{ id: senderJid, notify: msg.pushName }]);
+        }
+
+        if (isGroup && /^\.asta$/i.test(text.trim())) {
+          try {
+            await newSock.sendMessage(
+              jid,
+              { text: "أستا معاك 🤖" },
+              { quoted: msg }
+            );
+          } catch (error) {
+            console.error("Group invocation reply error:", error.stack || error);
+          }
+        }
+
+        const contact = senderJid ? contacts.get(senderJid) : null;
+        const nickname =
+          msg.pushName ||
+          contact?.notify ||
+          contact?.name ||
+          contact?.verifiedName ||
+          "اسم غير متاح";
+        const senderNumber = senderJid
+          ? senderJid.split("@")[0].split(":")[0]
+          : "غير معروف";
+        const senderLabel = nickname === senderNumber
+          ? nickname
+          : `${nickname} (${senderNumber})`;
 
         await notify(
           "📩 رسالة واتساب جديدة\n\n" +
-          "من: " + jid + "\n\n" +
+          (isGroup
+            ? `المجموعة: ${getChatName(jid)}\n`
+            : "") +
+          "المرسل: " + senderLabel + "\n\n" +
           "الرسالة:\n" + text
         );
       }
