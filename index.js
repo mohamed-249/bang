@@ -69,6 +69,36 @@ async function notify(message) {
   }
 }
 
+function isRetryableTelegramError(error) {
+  const code = error?.code || error?.cause?.code;
+  return (
+    ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED", "ENOTFOUND"].includes(code) ||
+    /socket hang up|network error|timed out/i.test(error?.message || "")
+  );
+}
+
+async function sendQrPhoto(chatId, image, options) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await bot.telegram.sendPhoto(
+        chatId,
+        { source: image },
+        options
+      );
+    } catch (error) {
+      if (attempt === 3 || !isRetryableTelegramError(error)) {
+        throw error;
+      }
+
+      console.error(
+        `Telegram QR photo send failed (attempt ${attempt}); retrying:`,
+        error.message
+      );
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
+  }
+}
+
 // =================================
 // MESSAGE EXTRACTION
 // =================================
@@ -141,8 +171,9 @@ bot.command("qr", async (ctx) => {
   try {
     const image = await QRCode.toBuffer(latestQR);
 
-    await ctx.replyWithPhoto(
-      { source: image },
+    await sendQrPhoto(
+      ctx.chat.id,
+      image,
       {
         caption:
           "📲 Scan using WhatsApp > Linked Devices."
@@ -216,7 +247,8 @@ async function connectWhatsApp() {
       logger: P({ level: "silent" }),
       browser: ["Bang Bot", "Chrome", "1.0.0"],
       connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000
+      defaultQueryTimeoutMs: 60000,
+      qrTimeout: 60000
     });
 
     sock = newSock;
@@ -246,9 +278,9 @@ async function connectWhatsApp() {
   try {
     const image = await QRCode.toBuffer(qr);
 
-    await bot.telegram.sendPhoto(
+    await sendQrPhoto(
       ADMIN,
-      { source: image },
+      image,
       {
         caption:
           "📲 Bang Bot - WhatsApp Pairing\n\n" +
