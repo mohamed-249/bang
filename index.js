@@ -385,7 +385,7 @@ app.use(express.json({ limit: "1mb" }));
 
 const telegramWebhook = bot.webhookCallback(WEBHOOK_PATH);
 
-app.post(WEBHOOK_PATH, telegramWebhook);
+app.use(telegramWebhook);
 
 // =================================
 // START
