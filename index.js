@@ -139,8 +139,12 @@ bot.command("qr", async (ctx) => {
       }
     );
   } catch (error) {
-    console.error("QR Error:", error);
-    await ctx.reply("❌ QR generation failed.");
+  console.error("QR ERROR DETAILS:", error.stack || error);
+
+  await ctx.reply(
+    "❌ QR Error\n\n" +
+    String(error.message || error)
+  );
   }
 });
 
