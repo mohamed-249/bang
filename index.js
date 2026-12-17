@@ -37,6 +37,7 @@ let latestQR = null;
 let reconnectTimer = null;
 let starting = false;
 let generation = 0;
+let lastQR = null;
 
 // =================================
 // SECURITY
@@ -219,13 +220,34 @@ async function connectWhatsApp() {
 
       // QR CODE
 
-      if (qr) {
-        latestQR = qr;
 
-        await notify(
-          "📲 WhatsApp QR is ready!\n\n" +
-          "Send /qr to view the code."
-        );
+
+      
+      if (qr && qr !== lastQR) {
+  latestQR = qr;
+  lastQR = qr;
+
+  console.log("New WhatsApp QR generated");
+
+  try {
+    const image = await QRCode.toBuffer(qr);
+
+    await bot.telegram.sendPhoto(
+      ADMIN,
+      { source: image },
+      {
+        caption:
+          "📲 Bang Bot - WhatsApp Pairing\n\n" +
+          "افتح واتساب > الأجهزة المرتبطة > ربط جهاز\n" +
+          "امسح رمز QR الآن."
+      }
+    );
+
+    console.log("QR sent to Telegram");
+
+  } catch (error) {
+    console.error("QR Send Error:", error);
+  }
       }
 
       // CONNECTED
