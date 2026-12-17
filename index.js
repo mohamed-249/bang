@@ -253,15 +253,14 @@ async function connectWhatsApp() {
       // CONNECTED
 
       if (connection === "open") {
-        connected = true;
-        latestQR = null;
-        starting = false;
+  connected = true;
+  latestQR = null;
+  lastQR = null;
+  starting = false;
 
-        console.log("WhatsApp Connected!");
-
-        await notify(
-          "🟢 Bang Bot connected to WhatsApp successfully!"
-        );
+  await notify(
+    "🟢 WhatsApp Connected Successfully!"
+  );
       }
 
       // DISCONNECTED
