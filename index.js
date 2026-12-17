@@ -8,7 +8,7 @@ const {
   DisconnectReason
 } = require("@whiskeysockets/baileys");
 
-const { Telegraf } = require("telegraf");
+const { Markup, Telegraf } = require("telegraf");
 const { randomInt } = require("node:crypto");
 const P = require("pino");
 
@@ -31,6 +31,11 @@ if (!TOKEN || !ADMIN || !DOMAIN) {
 }
 
 const bot = new Telegraf(TOKEN);
+const MAIN_MENU = Markup.keyboard([
+  ["🔗 ربط واتساب", "📊 حالة الاتصال"],
+  ["📨 إرسال رسالة", "ℹ️ المساعدة"],
+  ["❌ إلغاء"]
+]).resize().persistent();
 
 bot.catch((error, ctx) => {
   console.error(
@@ -48,6 +53,9 @@ let starting = false;
 let generation = 0;
 let pendingPairingRequest = null;
 let pairingInProgress = false;
+let awaitingPairingPhone = false;
+let pairingSocketReady = false;
+let pendingSend = null;
 
 // =================================
 // SECURITY
@@ -63,10 +71,14 @@ function isAdmin(ctx) {
 
 async function notify(message) {
   try {
-    await bot.telegram.sendMessage(ADMIN, message);
+    await bot.telegram.sendMessage(ADMIN, message, MAIN_MENU);
   } catch (error) {
     console.error("Telegram Error:", error.message);
   }
+}
+
+function replyWithMenu(ctx, message) {
+  return ctx.reply(message, MAIN_MENU);
 }
 
 // =================================
@@ -93,59 +105,97 @@ function getMessageText(message) {
 bot.start(async (ctx) => {
   if (!isAdmin(ctx)) return;
 
-  await ctx.reply(
-    "🤖 Welcome to Bang Bot!\n\n" +
-    "WhatsApp Control Panel\n\n" +
-    "/status - Connection status\n" +
-    "/qr <phone> - Get 8-digit WhatsApp pairing code\n" +
-    "/send - Send WhatsApp message\n" +
-    "/help - Commands"
+  awaitingPairingPhone = false;
+  pendingSend = null;
+  await replyWithMenu(
+    ctx,
+    "🤖 أهلاً بك في بوت بانغ!\n\n" +
+    "استخدم الأزرار للتحكم بواتساب."
   );
 });
 
-bot.help(async (ctx) => {
+async function showHelp(ctx) {
   if (!isAdmin(ctx)) return;
 
-  await ctx.reply(
-    "🤖 Bang Bot Commands\n\n" +
-    "/status\n" +
-    "/qr 201234567890 (رقم واتساب مع مفتاح الدولة)\n" +
-    "/send 201XXXXXXXXX | Hello"
+  await replyWithMenu(
+    ctx,
+    "🤖 المساعدة\n\n" +
+    "🔗 ربط واتساب: أرسل رقم الهاتف مع مفتاح الدولة، ثم أدخل كود الربط في واتساب.\n" +
+    "📊 حالة الاتصال: تعرض حالة واتساب.\n" +
+    "📨 إرسال رسالة: أدخل الرقم ثم نص الرسالة.\n\n" +
+    "يمكنك أيضًا استخدام /qr لبدء الربط."
   );
-});
+}
 
-bot.command("status", async (ctx) => {
+bot.help(showHelp);
+
+async function showStatus(ctx) {
   if (!isAdmin(ctx)) return;
 
-  await ctx.reply(
-    "🤖 Bang Bot Status\n\n" +
-    "Telegram: 🟢 Online\n" +
-    "WhatsApp: " +
-    (connected ? "🟢 Connected" : "🔴 Disconnected")
+  await replyWithMenu(
+    ctx,
+    "📊 حالة الاتصال\n\n" +
+    "تيليجرام: 🟢 متصل\n" +
+    "واتساب: " +
+    (connected ? "🟢 متصل" : "🔴 غير متصل")
   );
-});
+}
 
-bot.command("qr", async (ctx) => {
+bot.command("status", showStatus);
+bot.hears("📊 حالة الاتصال", showStatus);
+
+async function promptForPairingPhone(ctx) {
   if (!isAdmin(ctx)) return;
 
+  pendingSend = null;
   if (connected) {
-    return ctx.reply("✅ WhatsApp is already connected.");
+    return replyWithMenu(ctx, "✅ واتساب متصل بالفعل.");
   }
 
-  if (pairingInProgress || pendingPairingRequest) {
-    return ctx.reply("⏳ A pairing-code request is already in progress.");
+  if (pairingInProgress || pendingPairingRequest || awaitingPairingPhone) {
+    return replyWithMenu(ctx, "⏳ يوجد طلب ربط قيد التنفيذ بالفعل.");
   }
 
-  const phoneNumber = ctx.message.text
-    .replace(/^\/qr(@\w+)?\s*/i, "")
-    .trim()
-    .replace(/\D/g, "");
+  awaitingPairingPhone = true;
+  await replyWithMenu(
+    ctx,
+    "📱 أرسل رقم واتساب المراد ربطه مع مفتاح الدولة، أرقام فقط.\n" +
+    "مثال: 201234567890"
+  );
+}
 
+bot.command("qr", promptForPairingPhone);
+bot.hears("🔗 ربط واتساب", promptForPairingPhone);
+
+async function promptToSendMessage(ctx) {
+  if (!isAdmin(ctx)) return;
+  awaitingPairingPhone = false;
+  if (!connected || !sock) {
+    return replyWithMenu(ctx, "🔴 واتساب غير متصل حاليًا.");
+  }
+
+  pendingSend = { step: "phone" };
+  await replyWithMenu(
+    ctx,
+    "📱 أرسل رقم المستلم مع مفتاح الدولة، أرقام فقط."
+  );
+}
+
+bot.hears("📨 إرسال رسالة", promptToSendMessage);
+
+bot.hears("ℹ️ المساعدة", async (ctx) => {
+  if (!isAdmin(ctx)) return;
+  await showHelp(ctx);
+});
+
+async function handlePairingPhone(ctx, input) {
+  const phoneNumber = input.trim().replace(/\D/g, "");
   if (!/^\d{8,15}$/.test(phoneNumber)) {
-    return ctx.reply(
-      "أرسل رقم واتساب مع مفتاح الدولة، أرقام فقط.\n" +
-      "مثال: /qr 201234567890"
+    await replyWithMenu(
+      ctx,
+      "❌ الرقم غير صحيح. أرسل 8 إلى 15 رقمًا مع مفتاح الدولة."
     );
+    return;
   }
 
   pendingPairingRequest = {
@@ -153,28 +203,72 @@ bot.command("qr", async (ctx) => {
     phoneNumber,
     pairingCode: String(randomInt(0, 100000000)).padStart(8, "0")
   };
+  awaitingPairingPhone = false;
 
   try {
-    await ctx.reply(
-      "⏳ جاري طلب كود الربط لرقم واتساب. سأرسله هنا فور جاهزيته.\n" +
-      "في واتساب اختر الأجهزة المرتبطة > ربط باستخدام رقم الهاتف."
+    await replyWithMenu(
+      ctx,
+      "⏳ استلمت الرقم. جاري طلب كود الربط، وسأرسله هنا فور جاهزيته.\n" +
+      "في واتساب اختر: الأجهزة المرتبطة > ربط باستخدام رقم الهاتف."
     );
   } catch (error) {
     console.error("Pairing Acknowledgement Error:", error.stack || error);
   }
 
-  if (sock) {
+  if (sock && pairingSocketReady) {
     void processPairingRequest(sock);
   } else if (!starting) {
     connectWhatsApp().catch(console.error);
   }
-});
+}
+
+async function handleText(ctx) {
+  if (!isAdmin(ctx)) return;
+  const text = ctx.message.text.trim();
+
+  if (text === "إلغاء" || text === "❌ إلغاء") {
+    awaitingPairingPhone = false;
+    pendingSend = null;
+    return replyWithMenu(ctx, "✅ تم إلغاء العملية.");
+  }
+
+  if (awaitingPairingPhone) {
+    return handlePairingPhone(ctx, text);
+  }
+
+  if (pendingSend) {
+    if (pendingSend.step === "phone") {
+      const phoneNumber = text.replace(/\D/g, "");
+      if (!/^\d{8,15}$/.test(phoneNumber)) {
+        return replyWithMenu(ctx, "❌ الرقم غير صحيح. أعد إرسال الرقم مع مفتاح الدولة.");
+      }
+
+      pendingSend = { step: "message", phoneNumber };
+      return replyWithMenu(ctx, "✉️ أرسل نص الرسالة الآن.");
+    }
+
+    const request = pendingSend;
+    pendingSend = null;
+    try {
+      await sock.sendMessage(
+        request.phoneNumber + "@s.whatsapp.net",
+        { text }
+      );
+      return replyWithMenu(ctx, "✅ تم إرسال الرسالة.");
+    } catch (error) {
+      console.error("Send Error:", error);
+      return replyWithMenu(ctx, "❌ تعذر إرسال الرسالة.");
+    }
+  }
+
+  return replyWithMenu(ctx, "اختر أمرًا من الأزرار الموجودة أسفل المحادثة.");
+}
 
 bot.command("send", async (ctx) => {
   if (!isAdmin(ctx)) return;
 
   if (!connected || !sock) {
-    return ctx.reply("🔴 WhatsApp is disconnected.");
+    return replyWithMenu(ctx, "🔴 واتساب غير متصل حاليًا.");
   }
 
   const input = ctx.message.text
@@ -183,8 +277,9 @@ bot.command("send", async (ctx) => {
   const parts = input.split("|");
 
   if (parts.length < 2) {
-    return ctx.reply(
-      "Usage:\n/send 201XXXXXXXXX | Hello"
+    return replyWithMenu(
+      ctx,
+      "طريقة الاستخدام:\n/send 201XXXXXXXXX | نص الرسالة"
     );
   }
 
@@ -192,7 +287,7 @@ bot.command("send", async (ctx) => {
   const message = parts.slice(1).join("|").trim();
 
   if (!/^\d{8,15}$/.test(number) || !message) {
-    return ctx.reply("❌ Invalid number or message.");
+    return replyWithMenu(ctx, "❌ الرقم أو نص الرسالة غير صحيح.");
   }
 
   try {
@@ -201,13 +296,15 @@ bot.command("send", async (ctx) => {
       { text: message }
     );
 
-    await ctx.reply("✅ Message sent successfully.");
+    await replyWithMenu(ctx, "✅ تم إرسال الرسالة.");
 
   } catch (error) {
     console.error("Send Error:", error);
-    await ctx.reply("❌ Failed to send message.");
+    await replyWithMenu(ctx, "❌ تعذر إرسال الرسالة.");
   }
 });
+
+bot.on("text", handleText);
 
 async function processPairingRequest(targetSock) {
   if (!pendingPairingRequest || pairingInProgress) return;
@@ -229,7 +326,8 @@ async function processPairingRequest(targetSock) {
       await bot.telegram.sendMessage(
         request.chatId,
         "❌ تعذر طلب كود الربط: " +
-        String(error.message || error)
+        String(error.message || error),
+        MAIN_MENU
       );
     } catch (telegramError) {
       console.error("Pairing Error Notification Failed:", telegramError);
@@ -243,7 +341,8 @@ async function processPairingRequest(targetSock) {
       request.chatId,
       "🔐 كود ربط واتساب:\n\n" +
       code +
-      "\n\nأدخله في واتساب ضمن خيار «ربط باستخدام رقم الهاتف»."
+      "\n\nأدخله في واتساب ضمن خيار «ربط باستخدام رقم الهاتف».",
+      MAIN_MENU
     );
   } catch (error) {
     console.error("Pairing Code Delivery Error:", error.stack || error);
@@ -276,13 +375,21 @@ async function connectWhatsApp() {
     });
 
     sock = newSock;
+    pairingSocketReady = false;
 
     newSock.ev.on("creds.update", saveCreds);
 
     newSock.ev.on("connection.update", async (update) => {
       if (myGeneration !== generation) return;
 
-      const { connection, lastDisconnect } = update;
+      const { connection, qr, lastDisconnect } = update;
+
+      if (qr) {
+        pairingSocketReady = true;
+        if (pendingPairingRequest) {
+          void processPairingRequest(newSock);
+        }
+      }
 
       // CONNECTED
 
@@ -291,7 +398,7 @@ async function connectWhatsApp() {
         starting = false;
 
         await notify(
-          "🟢 WhatsApp Connected Successfully!"
+          "🟢 تم ربط واتساب بنجاح!"
         );
       }
 
@@ -300,6 +407,7 @@ async function connectWhatsApp() {
       if (connection === "close") {
         connected = false;
         sock = null;
+        pairingSocketReady = false;
 
         const error = lastDisconnect?.error;
         const code = error?.output?.statusCode;
@@ -312,17 +420,17 @@ async function connectWhatsApp() {
         console.log("==================================\n");
 
         await notify(
-          "🔴 WhatsApp Disconnected\n\n" +
-          "Code: " + (code || "Unknown") + "\n" +
-          "Reason: " + reason
+          "🔴 انقطع اتصال واتساب\n\n" +
+          "رمز الحالة: " + (code || "غير معروف") + "\n" +
+          "السبب: " + reason
         );
 
         starting = false;
 
         if (code === DisconnectReason.loggedOut) {
           await notify(
-            "⚠️ WhatsApp session logged out.\n" +
-            "A new pairing is required."
+            "⚠️ تم تسجيل الخروج من واتساب.\n" +
+            "يلزم بدء الربط من جديد."
           );
 
           return;
@@ -356,14 +464,12 @@ async function connectWhatsApp() {
         const text = getMessageText(msg);
 
         await notify(
-          "📩 New WhatsApp Message\n\n" +
-          "From: " + jid + "\n\n" +
-          "Message:\n" + text
+          "📩 رسالة واتساب جديدة\n\n" +
+          "من: " + jid + "\n\n" +
+          "الرسالة:\n" + text
         );
       }
     });
-
-    void processPairingRequest(newSock);
 
   } catch (error) {
     starting = false;
@@ -371,8 +477,8 @@ async function connectWhatsApp() {
     console.error("WhatsApp Startup Error:", error);
 
     await notify(
-      "❌ WhatsApp Startup Error\n\n" +
-      (error.message || "Unknown error")
+      "❌ تعذر بدء اتصال واتساب\n\n" +
+      (error.message || "خطأ غير معروف")
     );
 
     if (!reconnectTimer) {
@@ -424,7 +530,7 @@ async function main() {
       console.error("Telegram Webhook Setup Error:", error);
     }
 
-    await notify("🤖 Bang Bot Server Started");
+    await notify("🤖 تم تشغيل البوت بنجاح.");
     await connectWhatsApp();
   });
 }
